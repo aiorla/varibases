@@ -1,0 +1,82 @@
+# For a version's tag (v0.1.0, say), builds varibases for Linux, macOS and
+# Windows, and attaches the archives to a draft release, to be checked and
+# published by hand.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag names Cargo.toml's version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "varibases $GITHUB_REF_NAME" --notes ""
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pinned, so that the C library the binary needs stays known.
+          - os: ubuntu-24.04
+            platform: linux-x86-64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-latest
+            platform: macos-apple-silicon
+          - os: windows-latest
+            platform: windows-x86-64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: The pinned toolchain
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = Windows ]; then extra+=(--component llvm-tools); fi
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+            --profile minimal "${extra[@]}"
+      - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - name: On Linux, glibc 2.34 is enough
+        if: runner.os == 'Linux'
+        run: |
+          needs=$(objdump -T target/release/varibases | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
+          echo "needs $needs"
+          test "$(printf '%s\n' "$needs" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34
+      - name: On Windows, no DLL of the C runtime, which +crt-static builds in
+        if: runner.os == 'Windows'
+        run: |
+          objdump=$(cygpath -u "$(rustc --print sysroot)")/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe
+          "$objdump" -p target/release/varibases.exe | grep 'DLL Name' | tee dlls.txt
+          if grep -iE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt' dlls.txt; then
+            echo "needs the C runtime's DLLs" >&2
+            exit 1
+          fi
+      - name: Package the binary with the license, the README, the format and download.sh
+        run: |
+          name=varibases-$GITHUB_REF_NAME-${{ matrix.platform }}
+          mkdir -p "$name/docs"
+          cp LICENSE README.md download.sh "$name"/
+          cp docs/FORMAT.md "$name/docs/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/varibases.exe "$name"/
+            "$name"/varibases.exe --version
+            7z a "$name.zip" "$name"
+            echo "archive=$name.zip" >> "$GITHUB_ENV"
+          else
+            cp target/release/varibases "$name"/
+            "$name"/varibases --version
+            tar -czf "$name.tar.gz" "$name"
+            echo "archive=$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - run: gh release upload "$GITHUB_REF_NAME" "$archive"
