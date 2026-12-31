@@ -1,8 +1,8 @@
 # The table format
 
-Version 1. A table is one file for one ending of one game. There are two kinds,
-such as `KRPvK.antichess.dtw.vbt` and `KRPvK.antichess.wdl.vbt`.
-[`src/reader.rs`](../src/reader.rs) reads both and
+Version 1. A table is one file for one ending of one game. There are three kinds,
+such as `KRPvK.antichess.dtw.vbt`, `KRPvK.antichess.wdl.vbt` and
+`KRPvK.antichess.dtz.vbt`. [`src/reader.rs`](../src/reader.rs) reads them and
 [`src/pack.rs`](../src/pack.rs) writes them.
 
 ## What a table tells
@@ -18,8 +18,12 @@ A table has the positions with either side to move. For that side it tells:
   within 100 half-moves, and win from there in the same way. Where it could only
   win without the rule, that is a cursed win, and a blessed loss for the other
   side. In a game both are draws.
+- **`dtz`**, the distance to zeroing: within how many half-moves the winner can force a
+  capture, a pawn's move or the game's end, and win from there by `wdl`. Who wins is told
+  by `wdl` alone. Of cursed wins and blessed losses `dtz` tells nothing, and of the others
+  it only has some, as the rest [follow from the moves](#half-moves).
 
-**Moves to look up.** A table leaves out what some moves settle, as they lead to
+**Moves to look up.** `dtw` and `wdl` leave out what some moves settle, as they lead to
 other tables or end the game: captures, also en passant, and in Atomic promotions
 to a queen. A reader looks up where each of them leads. If a position has such
 moves and no other legal ones, it is worth the best of them. Otherwise it is worth
@@ -27,10 +31,10 @@ that or what the table says, whichever is better for the side to move. Without a
 legal move, the table alone tells how the game has ended. In `wdl` what such a
 move leads to counts as it is, since the 50-move rule's count begins anew there.
 
-Where a move to look up is as good as the others, a table may say anything worse than
-the truth. So both have to come from tables of the same kind. A capture can win as fast
-as another move, by `dtw`, and still be the only one of the two that the 50-move rule
-draws.
+Where a move to look up is as good as the others, these tables may say anything worse
+than the truth. So both have to come from tables of the same kind. A capture can win as
+fast as another move, by `dtw`, and still be the only one of the two that the 50-move
+rule draws.
 
 **Antichess** follows Lichess's rules, with its draw where only bishops and
 stuck pawns are left that can never meet. A capture has to be made, so a table
@@ -51,6 +55,38 @@ castling.
 The winner makes a game's last move. So a win in n moves takes 2n − 1 half-moves
 and a loss 2n. The 50-move rule leaves every win and loss in up to 50 moves.
 
+## Half-moves
+
+`wdl` takes the 50-move rule's count to be zero. What it calls a cursed win or a blessed
+loss is a draw at any count. Any other win or loss stands if the count and the `dtz` of
+the position come to 100 at most, and is a draw if not.
+
+A capture or a pawn's move takes one half-move. Any other move takes one more than the
+`dtz` of the position that it leads to. So the `dtz` is
+
+- *for a win*, the least that a move takes to a loss of the other side that isn't a
+  blessed one. A side that makes such a move each time wins.
+- *for a loss*, the most that a move takes.
+- *at the end of the game*, 0.
+
+**What a table leaves out.** Its reader finds these by the moves and what `wdl` says of
+the positions that they lead to:
+
+- a win in up to 1 half-move, and a loss in up to 2,
+- and in Antichess, where captures have to be made, also a win in 2 half-moves and a loss
+  in 3. A win is in 2 if none of its moves wins in 1, and one leads to a loss of the other
+  side that isn't a blessed one, in which that side has only captures and pawn's moves.
+
+Of all other wins of a side, a table has those with this side to move, or else the losses
+with the other side to move. The [file](#the-file) tells which. A win that it doesn't have
+follows from the losses that its moves lead to, and a loss from the wins. If one of the two
+has nothing that isn't left out, the file has neither, and the other follows in the same way.
+
+A value means nothing for what is left out, nor among a side's wins where it doesn't win,
+or among its losses where it doesn't lose. So a reader takes up to three steps. It looks at
+the moves as above, and then into the table, if that has the position's turn. If not, it
+takes the half-moves of each position that a move leads to, by the first two steps.
+
 ## The ending
 
 An ending is named by the pieces of its two sides, each in the order `K`, `Q`,
@@ -67,7 +103,12 @@ Numbers are unsigned, with the lowest byte first.
 
 1. A line of text that ends with a newline: `varibases 1 antichess KRPvK dtw`.
    It has the version of the format, the game, the ending and the kind.
-2. For each side to move, the first side before the second:
+2. In `dtz` alone a byte that tells which positions the table has. It is the sum of 1 for
+   those that the first side is to move in and wins, 2 for those that it is to move in and
+   loses, and 4 and 8 for the same with the second side. So 1 and 8 are both the first
+   side's wins, 2 and 4 the second's, and of each two the byte has one at most.
+3. For each side to move, the first side before the second, or in `dtz` for each of these
+   four that it has, in the same order:
    - for each [group](#the-number-of-a-position) of pieces its letter, a capital
      one for the first side, and for all groups but the first the order of its
      squares, a byte each: 64 of them, or 48 for pawns, which stand on squares
@@ -77,12 +118,12 @@ Numbers are unsigned, with the lowest byte first.
    - for each [part](#a-part) of the positions 16 bytes: where it begins in the
      file (8), how many codes it has (4), how many symbols (2), the number `b`
      of its index (1) and a 0 (1).
-3. The parts in the same order, each at the next multiple of 64 bytes, with
+4. The parts in the same order, each at the next multiple of 64 bytes, with
    zeros before it.
-4. Zeros up to a multiple of 64 bytes, then the SHA-256 of all bytes before it.
+5. Zeros up to a multiple of 64 bytes, then the SHA-256 of all bytes before it.
 
 Where both sides have the same pieces, only the positions with the first side to
-move are there.
+move are there, and in `dtz` only its wins or only its losses.
 
 ## The number of a position
 
@@ -116,12 +157,13 @@ as well. What the file holds for them means nothing.
 
 ## A value
 
-A value has 12 bits. In both kinds 0 is a draw for the side to move, an odd
+A value has 12 bits. In `dtw` and `wdl` 0 is a draw for the side to move, an odd
 number a win, and any other a loss.
 
 - In `dtw`, 2n + 1 is a win in n moves, and 2n + 2 a loss in n moves of the
   other side. So a win takes up to 2,047 moves.
 - In `wdl`, 1 is a win and 2 a loss. A cursed win is 3, and a blessed loss 4.
+- In `dtz`, 1 to 100 are the half-moves themselves.
 
 ## A part
 
@@ -160,7 +202,8 @@ position it looks for, and then from rule to rule down to the value.
 
 The order of the groups, but for pawns as the first, the orders of the squares,
 whether the last group is near to another, the symbols and `b` are up to the
-writer. So is every value that means nothing. Where a reader finds what a position
-is worth by a move to look up, the value may be anything that is no better. All this
-changes a file's size and how fast it is to read, and not what it tells. The two
+writer. So is every value that means nothing, and in `dtz` whether it has the wins of a
+side with this side to move or the other. In `dtw` and `wdl`, where a reader finds what
+a position is worth by a move to look up, the value may be anything that is no better.
+All this changes a file's size and how fast it is to read, and not what it tells. The
 tables of an ending don't depend on each other.

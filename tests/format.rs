@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use varibases::pack::{FREE, Packer, WORSE, file};
 use varibases::reader::{
-    Counts, Dtw, Group, Kind, Leaders, OVER, Order, PART, Table, Wdl, compare, counts, file_name,
-    name, turn, upright,
+    Counts, Dtw, Group, Kind, Leaders, MOST_AHEAD, OVER, Order, PART, Table, Wdl, compare, counts,
+    file_name, name, turn, upright,
 };
 use varibases::unpack::unpack;
 
@@ -79,7 +79,7 @@ impl Random {
             sides.push((order, parts));
             all.push(values);
         }
-        (file("test", &counts, Kind::Dtw, &sides), all)
+        (file("test", &counts, Kind::Dtw, 0, &sides), all)
     }
 
     /// Where the pieces of an ending stand, by side and kind.
@@ -147,13 +147,50 @@ fn reads_what_was_packed() {
             for _ in 0..20_000 {
                 let place = random.place(&table.counts);
                 let set = |side: usize, kind: usize| place[side][kind];
-                let value = side.get(&bytes, false, set);
+                let value = side.get(&bytes, false, set, |_| ());
                 assert_eq!(value, whole[side.order.number(false, set)]);
                 // The same position with the colours the other way around.
                 let over = |side: usize, kind: usize| turn(OVER, place[side][kind]);
-                assert_eq!(side.get(&bytes, true, over), value);
+                assert_eq!(side.get(&bytes, true, over, |_| ()), value);
             }
         }
+    }
+}
+
+/// The first lookup in a part, and no other, tells what to read ahead. That holds
+/// the part's symbols, and what stands around them unless the index is long.
+#[test]
+fn tells_once_what_to_read_ahead() {
+    let mut random = Random(5);
+    for (ending, short) in [("KvK", true), ("PPvPP", true), ("KPvKP", false)] {
+        let counts = counts(ending).unwrap();
+        let order = random.order(&counts, false);
+        let twice = |_| [random.below(1500) as u16; 2];
+        let values = (0..order.positions() / 2).flat_map(twice);
+        let part = Packer::default().pack(&values.collect::<Vec<_>>());
+        let bytes = file("test", &counts, Kind::Dtw, 0, &[(order, vec![part])]);
+        let table = Table::open(&bytes).unwrap();
+        let side = &table.sides[0];
+        let mut told = Vec::new();
+        for _ in 0..100 {
+            let place = random.place(&counts);
+            let set = |side: usize, kind: usize| place[side][kind];
+            side.get(&bytes, false, set, |range| told.push(range));
+        }
+        assert_eq!(told.len(), 1);
+        let range = told.remove(0);
+        assert!(range.len() <= MOST_AHEAD);
+        // Nothing else has been read.
+        let mut read = vec![0; bytes.len()];
+        read[range.clone()].copy_from_slice(&bytes[range]);
+        let part = &side.parts[0];
+        let symbol = |at| part.symbol(&bytes, at);
+        for symbol in (0..100).map(symbol) {
+            assert_eq!(part.covers(&read, symbol), part.covers(&bytes, symbol));
+            assert_eq!(part.rule(&read, symbol), part.rule(&bytes, symbol));
+        }
+        let codes = (0..100).all(|at| part.symbol(&read, at) == symbol(at));
+        assert_eq!(codes, short, "{ending}");
     }
 }
 
@@ -236,7 +273,7 @@ fn damage(near: bool) {
             if name(&table.counts) == "KRvK" {
                 for _ in 0..200 {
                     let place = random.place(&counts);
-                    side.get(&bytes, false, |side, kind| place[side][kind]);
+                    side.get(&bytes, false, |side, kind| place[side][kind], |_| ());
                 }
             }
             for (i, part) in side.parts.iter().enumerate() {
@@ -303,6 +340,7 @@ fn names_endings_and_what_tables_tell() {
     let file = |kind| file_name("antichess", &ending, kind);
     assert_eq!(file(Kind::Dtw), "KRPvK.antichess.dtw.vbt");
     assert_eq!(file(Kind::Wdl), "KRPvK.antichess.wdl.vbt");
+    assert_eq!(file(Kind::Dtz), "KRPvK.antichess.dtz.vbt");
     assert_eq!(upright(&ending, 1), (ending, 1, false));
     let [first, second] = ending;
     assert_eq!(upright(&[second, first], 1), (ending, 0, true));
@@ -334,7 +372,7 @@ fn a_table_tells_its_kind() {
     let values = random.values(order.positions());
     let sides = [(order, vec![Packer::default().pack(&values)])];
     for kind in Kind::ALL {
-        let bytes = file("test", &counts, kind, &sides);
+        let bytes = file("test", &counts, kind, 1, &sides);
         assert!(bytes.starts_with(format!("varibases 1 test KvK {}\n", kind.word()).as_bytes()));
         assert_eq!(Table::open(&bytes).unwrap().kind, kind);
         let at = bytes.iter().position(|&byte| byte == b'\n').unwrap() - 1;
@@ -342,5 +380,52 @@ fn a_table_tells_its_kind() {
         new[at] = b'x';
         let error = Table::open(&new).err().unwrap();
         assert!(error.ends_with("is new to this program"), "{error}");
+    }
+}
+
+/// A table of half-moves has a side's wins at its own turns or at the other side's, or
+/// neither, and a reader finds each where the file has it. No other file opens.
+#[test]
+fn half_moves_have_the_turns_that_the_file_says() {
+    let mut random = Random(5);
+    // By ending, how many of the four there are, and which two tell the same side's wins.
+    for (ending, most, same) in [("KvN", 4, [0b1001, 0b0110]), ("KvK", 2, [0b11; 2])] {
+        let counts = counts(ending).unwrap();
+        let all = (0..most).map(|_| {
+            let order = random.order(&counts, false);
+            let values: Vec<_> = (0..order.positions()).map(|_| random.below(9)).collect();
+            let values = values.into_iter().map(|value| value as u16).collect();
+            (order, values)
+        });
+        let all: Vec<(Order, Vec<u16>)> = all.collect();
+        for has in 0..1u8 << most {
+            let own = |i: &usize| has >> i & 1 == 1;
+            let sides = (0..most).filter(own).map(|i| {
+                let (order, values) = &all[i];
+                (order.clone(), vec![Packer::default().pack(values)])
+            });
+            let sides: Vec<_> = sides.collect();
+            let bytes = file("test", &counts, Kind::Dtz, has, &sides);
+            let table = Table::open(&bytes);
+            assert_eq!(table.is_err(), same.iter().any(|&two| has & two == two));
+            let Ok(table) = table else {
+                continue;
+            };
+            for (i, (_, values)) in all.iter().enumerate() {
+                let side = table.dtz(i / 2, i % 2 == 0);
+                assert_eq!(side.is_some(), own(&i), "{ending} {has:#b} {i}");
+                if let Some(side) = side {
+                    assert!(unpack(&bytes, side, 0, |value| value) == *values);
+                }
+            }
+            // One more or one less than there are, or one that this ending doesn't have.
+            let at = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+            assert_eq!(bytes[at], has);
+            for wrong in (0..8).map(|bit| has ^ 1 << bit) {
+                let mut bytes = bytes.clone();
+                bytes[at] = wrong;
+                assert!(Table::open(&bytes).is_err(), "{ending} {wrong:#b}");
+            }
+        }
     }
 }

@@ -77,6 +77,17 @@ impl Game {
         pieces(next) < pieces(counts) || self == Game::Atomic && queens(next) > queens(counts)
     }
 
+    /// A `dtz` table doesn't tell wins within so many half-moves, nor losses within one
+    /// more, as a look at the moves finds them. With one half-move a move begins the count
+    /// anew or ends the game. In Antichess, where captures have to be made, one often forces
+    /// the other side to do so, and that takes two.
+    pub fn soon(self) -> u16 {
+        match self {
+            Game::Antichess => 2,
+            Game::Atomic => 1,
+        }
+    }
+
     /// The position that a setup without castling rights stands for. None if
     /// the side to move could take the king.
     pub fn position(self, setup: Setup) -> Result<Option<VariantPosition>, String> {

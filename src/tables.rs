@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use shakmaty::variant::VariantPosition;
-use shakmaty::{MoveList, Position};
+use shakmaty::{Move, MoveList, Position};
 
 use crate::make::grid::place;
-use crate::reader::{CHECKSUM, Counts, Dtw, Kind, Table, Wdl, counts, file_name, upright};
-use crate::rules::Game;
+use crate::reader::{CHECKSUM, Counts, Dtw, Kind, Side, Table, Wdl, counts, file_name, upright};
+use crate::rules::{COUNT, Game};
+
+/// The half-moves of a cursed win and of a blessed loss. So many are too late at any count.
+pub const LATE: u16 = COUNT as u16 + 1;
 
 /// The path of an ending's table in a folder.
 pub fn path(game: Game, dir: &Path, counts: &Counts, kind: Kind) -> PathBuf {
@@ -68,7 +71,7 @@ pub fn held(game: Game, dir: &Path) -> Result<Vec<(Counts, Kind)>, String> {
     Ok(all)
 }
 
-/// What the tables of a kind tell.
+/// What the tables of a kind tell of who wins.
 pub trait Told: Copy + PartialEq + std::fmt::Debug {
     const KIND: Kind;
     fn of_value(value: u16) -> Self;
@@ -175,10 +178,14 @@ impl Tables {
 
     /// What a position is worth to the side to move, by the tables of a kind.
     pub fn look<T: Told>(&self, pos: &VariantPosition) -> Result<T, String> {
-        let moves = pos.legal_moves();
-        match self.game.ended(pos, &moves) {
+        self.look_by(pos, &pos.legal_moves())
+    }
+
+    /// The same for a position with these moves.
+    fn look_by<T: Told>(&self, pos: &VariantPosition, moves: &MoveList) -> Result<T, String> {
+        match self.game.ended(pos, moves) {
             Some(length) => Ok(T::of_length(length)),
-            None => self.tell(pos, &moves),
+            None => self.tell(pos, moves),
         }
     }
 
@@ -191,14 +198,118 @@ impl Tables {
     pub fn tell<T: Told>(&self, pos: &VariantPosition, moves: &MoveList) -> Result<T, String> {
         let looked_up = self.looked_up(moves);
         if looked_up.is_empty() {
-            return self.told(pos);
+            return Ok(T::of_value(self.value(pos, T::KIND)?));
         }
         let best = self.best(pos, &looked_up)?;
         // Who promotes to a queen could also do so to a rook.
         if looked_up.len() == moves.len() {
             return Ok(best);
         }
-        Ok(better(best, self.told(pos)?))
+        Ok(better(best, T::of_value(self.value(pos, T::KIND)?)))
+    }
+
+    /// Within how many half-moves the side that wins a position can force a capture, a
+    /// pawn's move or the game's end and win from there, or `LATE` if the 50-move rule
+    /// draws the game first. None if neither side wins. This takes `wdl` and `dtz`
+    /// tables.
+    pub fn half_moves(&self, pos: &VariantPosition) -> Result<Option<u16>, String> {
+        let moves = pos.legal_moves();
+        let wins = match self.look_by(pos, &moves)? {
+            Wdl::Draw => return Ok(None),
+            Wdl::CursedWin | Wdl::BlessedLoss => return Ok(Some(LATE)),
+            outcome => outcome == Wdl::Win,
+        };
+        let own = |pos: &_, moves: &_, wins| match self.soon(pos, moves, wins)? {
+            None => self.stored(pos, wins),
+            soon => Ok::<_, String>(soon),
+        };
+        if let Some(found) = own(pos, &moves, wins)? {
+            return Ok(Some(found));
+        }
+        // The table tells it at the other side's turns, so it takes a look at each move
+        // that doesn't begin the count anew, or if it wins at those that keep the win.
+        let nowhere = || format!("no table tells the half-moves of {}", pos.board());
+        let mut all = Vec::new();
+        for &m in moves.iter().filter(|m| !m.is_zeroing()) {
+            let mut after = pos.clone();
+            after.play_unchecked(m);
+            let replies = after.legal_moves();
+            if !wins || self.look_by::<Wdl>(&after, &replies)? == Wdl::Loss {
+                all.push(own(&after, &replies, !wins)?.ok_or_else(nowhere)? + 1);
+            }
+        }
+        let all = all.into_iter();
+        let found = if wins { all.min() } else { all.max() };
+        found.ok_or_else(nowhere).map(Some)
+    }
+
+    /// The same for the position before a move, if that is the one to make.
+    pub fn half_moves_by(&self, m: Move, after: &VariantPosition) -> Result<u16, String> {
+        let then = if m.is_zeroing() {
+            matches!(self.look(after)?, Wdl::Win | Wdl::Loss).then_some(0)
+        } else {
+            self.half_moves(after)?
+        };
+        Ok(then.map_or(LATE, |then| LATE.min(then + 1)))
+    }
+
+    /// The half-moves of a win or a loss that stands and has these moves, if a look at
+    /// them finds it: if the winner needs no more than `Game::soon` once it is to move. The
+    /// tables don't tell these.
+    fn soon(
+        &self,
+        pos: &VariantPosition,
+        moves: &MoveList,
+        wins: bool,
+    ) -> Result<Option<u16>, String> {
+        if self.game.ended(pos, moves).is_some() {
+            return Ok(Some(0));
+        }
+        let play = |&m: &Move| {
+            let mut after = pos.clone();
+            after.play_unchecked(m);
+            after
+        };
+        let all = moves.iter().copied();
+        let (anew, others): (MoveList, MoveList) = all.partition(|m| m.is_zeroing());
+        if !wins {
+            let mut most = 1;
+            for after in others.iter().map(play) {
+                match self.soon(&after, &after.legal_moves(), true)? {
+                    Some(soon) => most = most.max(soon + 1),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(most));
+        }
+        for after in anew.iter().map(play) {
+            if self.look::<Wdl>(&after)? == Wdl::Loss {
+                return Ok(Some(1));
+            }
+        }
+        for after in others.iter().map(play) {
+            // Any other move that wins so soon ends the game in Atomic, which takes a check.
+            // In Antichess it leaves only moves that begin the count anew, but never none, as
+            // a side without a move has won.
+            if self.game == Game::Atomic && !after.is_check() {
+                continue;
+            }
+            let replies = after.legal_moves();
+            let forced = match self.game {
+                Game::Antichess => replies.iter().all(|m| m.is_zeroing()),
+                Game::Atomic => replies.is_empty(),
+            };
+            if forced && self.look_by::<Wdl>(&after, &replies)? == Wdl::Loss {
+                return Ok(Some(self.game.soon()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the `dtz` table itself says of a position that the side to move wins, or
+    /// loses. None if it doesn't have these.
+    fn stored(&self, pos: &VariantPosition, wins: bool) -> Result<Option<u16>, String> {
+        self.read(pos, Kind::Dtz, |table, to_move| table.dtz(to_move, wins))
     }
 
     /// Those of a position's moves that are looked up.
@@ -207,14 +318,26 @@ impl Tables {
         all.filter(|&m| self.game.looks_up(m)).collect()
     }
 
-    /// What its table says of a position by itself.
-    fn told<T: Told>(&self, pos: &VariantPosition) -> Result<T, String> {
+    /// What its table of lengths or outcomes says of a position by itself.
+    pub fn value(&self, pos: &VariantPosition, kind: Kind) -> Result<u16, String> {
+        let value = self.read(pos, kind, |table, to_move| table.sides.get(to_move))?;
+        value.ok_or_else(|| format!("a {} table has no such value", kind.word()))
+    }
+
+    /// What its table of a kind says of a position on one of its sides, by who is to move
+    /// there.
+    fn read(
+        &self,
+        pos: &VariantPosition,
+        kind: Kind,
+        side: impl Fn(&Table, usize) -> Option<&Side>,
+    ) -> Result<Option<u16>, String> {
         let place = place(pos.board());
         let counts = place.map(|side| side.map(|set| set.count() as u8));
         let (counts, to_move, swapped) = upright(&counts, usize::from(pos.turn().is_black()));
-        let Mapped { table, bytes } = self.get(&counts, T::KIND)?;
+        let Mapped { table, bytes } = self.get(&counts, kind)?;
         let set = |side: usize, kind: usize| place[side ^ usize::from(swapped)][kind].0;
-        Ok(T::of_value(table.sides[to_move].get(bytes, swapped, set)))
+        Ok(side(table, to_move).map(|side| side.get(bytes, swapped, set, |_| ())))
     }
 
     /// The best that these moves of a position lead to, one at least.

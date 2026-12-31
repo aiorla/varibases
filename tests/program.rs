@@ -28,28 +28,53 @@ fn makes_checks_and_looks_up() {
             .collect()
     };
     let count = names(".dtw.vbt").len();
-    assert_eq!(names(".wdl.vbt").len(), count);
+    assert_eq!(
+        [".wdl.vbt", ".dtz.vbt"].map(|kind| names(kind).len()),
+        [count; 2]
+    );
 
     let checked = run(&["check", "antichess", at, "--positions", "500"]).unwrap();
     assert!(
-        checked.starts_with(&format!("{} tables and ", 2 * count)),
+        checked.starts_with(&format!("{} tables and ", 3 * count)),
         "{checked}"
     );
-    let fen = "8/8/7k/8/4R3/1P6/8/8 w - - 0 1";
-    let first = |lines: &str| lines.lines().take(4).collect::<Vec<_>>().join(", ");
-    let lengths = first(&run(&["probe", "antichess", at, fen]).unwrap());
+    // What a position and its first moves lead to, at a count of half-moves.
+    let first = |board: &str, half_moves: u32| {
+        let fen = format!("{board} w - - {half_moves} 1");
+        let lines = run(&["probe", "antichess", at, &fen]).unwrap();
+        lines.lines().take(4).collect::<Vec<_>>().join("; ")
+    };
+    let (soon, later) = ("8/8/7k/8/4R3/1P6/8/8", "1R6/6k1/2P5/8/8/8/8/8");
     assert_eq!(
-        lengths,
-        "win in 27, b3b4 win in 27, e4e3 win in 27, e4e1 draw"
+        first(soon, 0),
+        "win in 27, dtz 1; b3b4 win in 27, dtz 1; e4e3 win in 27, dtz 3; e4e1 draw"
     );
+    // The rook can't wait for the pawn any more.
+    let too_late = "win in 27, dtz 1; b3b4 win in 27, dtz 1; e4e1 draw; e4e2 draw";
+    assert_eq!(first(soon, 98), too_late);
+    let forced = "win in 20, dtz 6; b8b1 win in 20, dtz 6; b8b2 win in 20, dtz 6; \
+                  b8b3 win in 20, dtz 6";
+    assert_eq!(first(later, 94), forced);
+    let drawn = "win in 20, dtz 6, a draw by the 50-move rule; ";
+    assert!(first(later, 95).starts_with(drawn));
 
-    // Without the lengths, outcomes are looked up but have nothing to be checked
-    // against.
+    // Without the tables of half-moves, only those are known that a look at the moves finds.
+    for path in names(".dtz.vbt") {
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(first(soon, 98), too_late);
+    assert_eq!(
+        first(later, 95),
+        "win in 20; b8b1 win in 20; b8b2 win in 20; b8b3 win in 20"
+    );
+    // Without the lengths, outcomes are, but have nothing to be checked against.
     for path in names(".dtw.vbt") {
         std::fs::remove_file(path).unwrap();
     }
-    let outcomes = first(&run(&["probe", "antichess", at, fen]).unwrap());
-    assert_eq!(outcomes, "win, b3b4 win, e4e3 win, e4e1 draw");
+    assert_eq!(
+        first(soon, 0),
+        "win, dtz 1; b3b4 win, dtz 1; e4e3 win, dtz 3; e4e1 draw"
+    );
     let error = run(&["check", "antichess", at]).unwrap_err();
     assert!(error.contains("is missing"), "{error}");
     let whole = run(&["check", "antichess", at, "--positions", "0"]).unwrap();
@@ -71,10 +96,10 @@ fn knows_atomic_too() {
     let at = dir.to_str().unwrap();
     run(&["make", "atomic", at, "KQvK"]).unwrap();
     let checked = run(&["check", "atomic", at, "--positions", "500"]).unwrap();
-    assert!(checked.starts_with("2 tables and "), "{checked}");
+    assert!(checked.starts_with("3 tables and "), "{checked}");
     let told = run(&["probe", "atomic", at, "7k/8/5K2/8/8/8/8/6Q1 w - - 0 1"]).unwrap();
     assert!(
-        told.starts_with("win in 1\ng1g7 win in 1\nf6e5 win in 2\n"),
+        told.starts_with("win in 1, dtz 1\ng1g7 win in 1, dtz 1\nf6e5 win in 2, dtz 3\n"),
         "{told}"
     );
     std::fs::remove_dir_all(&dir).unwrap();

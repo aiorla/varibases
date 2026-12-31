@@ -3,7 +3,11 @@
 //! many moves comes down to a game's end that way, a move at a time. Outcomes
 //! alone wouldn't, so they are held against the lengths. Only where a win is
 //! long enough for the 50-move rule, they are held against those a move later.
+//! The half-moves up to a capture or pawn's move go down as lengths do. They tell
+//! of each win and loss whether the rule draws it, and so outcomes are held against
+//! them too.
 
+use std::fmt::Debug;
 use std::path::Path;
 
 use shakmaty::fen::Fen;
@@ -11,17 +15,17 @@ use shakmaty::variant::VariantPosition;
 use shakmaty::{Bitboard, EnPassantMode, MoveList, Position};
 
 use crate::make::grid::{Place, sets, setup};
-use crate::pack::squares;
-use crate::reader::{Counts, Dtw, Kind, Placed, Wdl, file_name};
+use crate::reader::{Counts, Dtw, Group, Kind, Leaders, Wdl, file_name};
 use crate::rules::Game;
-use crate::tables::{Tables, Told, better, path};
+use crate::tables::{LATE, Tables, Told, better, path};
 use crate::threads::each;
 
 /// Checks these tables of a game in a folder, on so many threads: that their
 /// bytes are those that were written, and `most` positions from all over with
 /// each side to move, or all if there are fewer. Those that a table can't tell
-/// are passed over: where every move is a capture, and where the side to move
-/// could take the king. Gives how many it compared.
+/// are passed over: where every move is a capture, where the side to move could
+/// take the king, and in `dtz` where the game is a draw. Gives how many it
+/// compared.
 pub fn check(
     game: Game,
     dir: &Path,
@@ -60,16 +64,14 @@ fn table(tables: &Tables, own: &(Counts, Kind), most: usize) -> Result<usize, St
     }
     let name = file_name(tables.game.word(), counts, *kind);
     let mut checked = 0;
-    for (to_move, side) in own.table.sides.iter().enumerate() {
-        let groups = side.order.groups();
-        // Any order of the squares comes to all of them, so also where the last
-        // group has several.
-        let ways = |own: &Placed| sets(own.group, &squares(own.group, &own.places));
-        let each = groups.iter().map(ways);
-        let mut sets: Vec<Vec<Bitboard>> = each.collect();
-        let kept = side.order.leaders.kept.iter();
-        sets[0] = kept.map(|&way| sets[0][way as usize]).collect();
-        let positions = side.order.positions();
+    let mut groups = Group::all(counts);
+    groups.sort_by_key(|group| !group.is_pawns());
+    let ways = |own: &Group| sets(*own, &own.board().collect::<Vec<_>>());
+    let mut sets: Vec<Vec<Bitboard>> = groups.iter().map(ways).collect();
+    let kept = Leaders::of(groups[0]).kept.iter();
+    sets[0] = kept.map(|&way| sets[0][way as usize]).collect();
+    let positions = sets.iter().map(Vec::len).product();
+    for to_move in 0..if counts[0] == counts[1] { 1 } else { 2 } {
         let step = step(positions);
         for i in 0..positions.min(most) {
             let mut left = (i as u128 * step as u128 % positions as u128) as usize;
@@ -80,7 +82,7 @@ fn table(tables: &Tables, own: &(Counts, Kind), most: usize) -> Result<usize, St
                 left /= sets.len();
                 apart &= taken.is_disjoint(set);
                 taken |= set;
-                place[usize::from(own.group.side)][usize::from(own.group.kind)] = set;
+                place[usize::from(own.side)][usize::from(own.kind)] = set;
             }
             if !apart {
                 continue;
@@ -95,22 +97,47 @@ fn table(tables: &Tables, own: &(Counts, Kind), most: usize) -> Result<usize, St
                 continue;
             }
             // What the table says of a game that has ended is checked too.
-            let length: Dtw = tables.tell(&pos, &moves)?;
             let wrong = match kind {
                 Kind::Dtw => {
                     let expected = match tables.game.ended(&pos, &moves) {
                         Some(length) => length,
                         None => tables.best(&pos, &moves)?,
                     };
-                    differ(length, expected, "moves say")
+                    differ(tables.tell(&pos, &moves)?, expected, "moves say")
                 }
                 Kind::Wdl => {
                     let told: Wdl = tables.tell(&pos, &moves)?;
+                    let length: Dtw = tables.tell(&pos, &moves)?;
                     if tables.game.is_long(length) {
                         differ(told, by_rule(tables, &pos, &moves, told)?, "moves say")
                     } else {
                         differ(told, Wdl::of_length(length), "length says")
                     }
+                }
+                Kind::Dtz => {
+                    let outcome: Wdl = tables.tell(&pos, &moves)?;
+                    if outcome == Wdl::Draw {
+                        continue;
+                    }
+                    let lost = outcome < Wdl::Draw;
+                    let mut by_moves = Vec::new();
+                    for &m in &moves {
+                        let mut after = pos.clone();
+                        after.play_unchecked(m);
+                        if lost || tables.look::<Wdl>(&after)? == Wdl::Loss {
+                            by_moves.push(tables.half_moves_by(m, &after)?);
+                        }
+                    }
+                    let by_moves = by_moves.into_iter();
+                    let expected = match lost {
+                        // A game that has ended needs no more half-moves.
+                        _ if moves.is_empty() => 0,
+                        true => by_moves.max().expect("a move"),
+                        // One that wins may only lead to a draw by the rule.
+                        false => by_moves.min().unwrap_or(LATE),
+                    };
+                    let told = tables.half_moves(&pos)?.expect("not a draw");
+                    differ(told, expected, "moves say")
                 }
             };
             if let Some(wrong) = wrong {
@@ -147,7 +174,7 @@ fn by_rule(
 }
 
 /// What is wrong, if a table tells something else than it should.
-fn differ<T: Told>(told: T, expected: T, by: &str) -> Option<String> {
+fn differ<T: PartialEq + Debug>(told: T, expected: T, by: &str) -> Option<String> {
     (told != expected).then(|| format!("{told:?}, but its {by} {expected:?},"))
 }
 
@@ -159,43 +186,53 @@ mod tests {
     use crate::reader::{Table, counts};
     use crate::unpack::unpack;
 
-    /// A table of either kind that is wrong about one position is found out,
-    /// though its checksum is right, and so is one whose bytes have changed.
+    /// A table of any kind that is wrong about one position is found out, though
+    /// its checksum is right, and so is one whose bytes have changed.
     #[test]
     fn a_wrong_table_is_found_out() {
         let dir = std::env::temp_dir().join(format!("check-tables-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (game, ending) = (Game::Antichess, counts("KvR").unwrap());
         make(game, &dir, vec![ending], 1).unwrap();
-        for (kind, by) in [(Kind::Dtw, "its moves say"), (Kind::Wdl, "its length says")] {
+        // The king to move loses on c3 to the rook on a1, and the rook to move wins
+        // on c3 against the king on a1, which no lost position leads to.
+        let places = [(1 << 18, 1), (1, 1 << 18)]
+            .map(|(king, rook)| [[0, 0, 0, 0, 0, king], [0, 0, 0, rook, 0, 0]]);
+        // A wrong table, its side to move, what it says if not the next value, the
+        // table that shows it, and by what.
+        for (kind, wrong, value, shown, by) in [
+            (Kind::Dtw, 0, None, Kind::Dtw, "its moves say"),
+            (Kind::Dtw, 1, None, Kind::Dtw, "its moves say"),
+            (Kind::Wdl, 0, None, Kind::Wdl, "its length says"),
+            (Kind::Wdl, 1, None, Kind::Wdl, "its length says"),
+            (Kind::Wdl, 1, Some(3), Kind::Dtz, "its moves say"),
+            (Kind::Dtz, 0, None, Kind::Dtz, "its moves say"),
+        ] {
             let path = path(game, &dir, &ending, kind);
             let sound = std::fs::read(&path).unwrap();
             let table = Table::open(&sound).unwrap();
-            // The king on c3 and the rook on h8, by the side to move.
-            let place = [[0, 0, 0, 0, 0, 1 << 18], [0, 0, 0, 1 << 63, 0, 0]];
-            let wrong = [0, 1].map(|wrong| {
-                let sides = table.sides.iter().enumerate().map(|(to_move, side)| {
-                    let mut values = unpack(&sound, side, 0, |value| value);
-                    if to_move == wrong {
-                        values[side.order.number(false, |side, kind| place[side][kind])] ^= 1;
-                    }
-                    (side.order.clone(), vec![Packer::default().pack(&values)])
-                });
-                file(game.word(), &ending, kind, &sides.collect::<Vec<_>>())
+            let sides = table.sides.iter().enumerate().map(|(to_move, side)| {
+                let mut values = unpack(&sound, side, 0, |value| value);
+                if to_move == wrong {
+                    let set = |side: usize, kind: usize| places[wrong][side][kind];
+                    let number = side.order.number(false, set);
+                    values[number] = value.unwrap_or(values[number] ^ 1);
+                }
+                (side.order.clone(), vec![Packer::default().pack(&values)])
             });
+            let sides: Vec<_> = sides.collect();
+            let wrong = file(game.word(), &ending, kind, table.has, &sides);
             let mut changed = sound.clone();
             *changed.last_mut().unwrap() ^= 1;
-            let found = |bytes: &[u8]| {
+            let found = |bytes: &[u8], kind| {
                 std::fs::write(&path, bytes).unwrap();
                 check(game, &dir, &[(ending, kind)], 1000, 1)
             };
-            for wrong in wrong {
-                let error = found(&wrong).unwrap_err();
-                assert!(error.contains(by), "{error}");
-            }
-            let error = found(&changed).unwrap_err();
+            let error = found(&wrong, shown).unwrap_err();
+            assert!(error.contains(by), "{error}");
+            let error = found(&changed, kind).unwrap_err();
             assert!(error.ends_with("is damaged"), "{error}");
-            assert!(found(&sound).unwrap() > 0);
+            assert!(found(&sound, kind).unwrap() > 0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

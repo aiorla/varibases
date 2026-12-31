@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use shakmaty::Bitboard;
 
@@ -10,7 +11,7 @@ use super::path::{Care, squares};
 use super::{DRAW, UNTOLD};
 use crate::pack::{FREE, Packed, Packer, WORSE, fill};
 use crate::reader::{Group, Leaders, Order, PART};
-use crate::threads::each;
+use crate::threads::{each, share};
 
 /// How an order of squares is looked for that stands for all places of the other
 /// pieces, one of many for a square of another piece, and such a one in a hurry.
@@ -82,6 +83,10 @@ pub struct Known<'a> {
     pub values: &'a [u8],
     /// By row, the squares where it may tell anything worse as well.
     pub worse: &'a [u64],
+    /// By one of those values, what it comes down to in a table of this kind.
+    pub plain: &'a [u8; 256],
+    /// And what stands for that in the table.
+    pub told: &'a [u16; 256],
 }
 
 impl Known<'_> {
@@ -91,19 +96,43 @@ impl Known<'_> {
         let worse = self.worse[position / 64] >> (position % 64) & 1 == 1;
         (self.values[position], worse)
     }
+
+    /// Whether there is anything to tell, by so many threads.
+    pub fn tells(&self, threads: usize) -> bool {
+        let found = AtomicBool::new(false);
+        share(threads, self.values.chunks(1 << 20), |values| {
+            let told = |&value: &u8| self.told[usize::from(value)] != FREE;
+            if !found.load(Relaxed) && values.iter().any(told) {
+                found.store(true, Relaxed);
+            }
+        });
+        found.into_inner()
+    }
 }
 
-/// The sides of a table, packed by so many threads from what is known with each
-/// side to move.
-pub fn pack(grid: &Grid, own: [Known; 2], threads: usize) -> Vec<(Order, Vec<Packed>)> {
-    let alike = grid.counts[0] == grid.counts[1];
-    let sides = own[..if alike { 1 } else { 2 }].iter().map(|&known| {
+/// Positions with one side to move, packed by so many threads from what is known of
+/// them. Of several that would do, these are the ones that take the least room, and it
+/// gives which ones they are.
+pub fn pack(grid: &Grid, own: &[Known], threads: usize) -> (usize, (Order, Vec<Packed>)) {
+    let each = own.iter().map(|&known| {
         let orders = Orders::new(grid, known, threads);
-        let (choice, last) = orders.choose(threads);
-        let finder = orders.finder(&choice, &last);
-        (finder.order(), parts(&finder, PART, threads))
+        let tried = orders.alone(threads);
+        (orders, tried)
     });
-    sides.collect()
+    let mut all: Vec<_> = each.enumerate().collect();
+    // What takes over a quarter more room than another by then hardly ever ends up smaller,
+    // and these first orders take a sixth of the time.
+    let least = all.iter().map(|(_, (_, tried))| tried[0].0).min();
+    let least = least.expect("one at least");
+    all.retain(|(_, (_, tried))| 4 * tried[0].0 <= 5 * least);
+    let each = all.into_iter().map(|(at, (orders, tried))| {
+        let chosen = orders.choose(tried, threads);
+        (at, orders, chosen)
+    });
+    let best = each.min_by_key(|(_, _, (bytes, _))| *bytes);
+    let (at, orders, (_, (choice, last))) = best.expect("one at least");
+    let finder = orders.finder(&choice, &last);
+    (at, (finder.order(), parts(&finder, PART, threads)))
 }
 
 /// An order of an ending's groups, each by its number among all.
@@ -114,6 +143,10 @@ struct Choice {
     /// group's depends.
     near: Option<usize>,
 }
+
+/// Orders that were tried, each with the ways of the last group in it and about how many
+/// bytes it takes, the least first.
+type Tried = Vec<(usize, (Choice, Vec<Ways>))>;
 
 /// The ways of an ending's groups, in the orders of their squares that a table
 /// may have.
@@ -206,20 +239,29 @@ impl<'a> Orders<'a> {
         each.collect()
     }
 
-    /// The order that takes about the least room, with the ways of the last
-    /// group in it.
-    fn choose(&self, threads: usize) -> (Choice, Vec<Ways>) {
-        let all = self.choices().into_iter();
-        let (near, alone): (Vec<_>, Vec<_>) = all.partition(|choice| choice.near.is_some());
+    /// The best with one order of the last group.
+    fn alone(&self, threads: usize) -> Tried {
+        let mut all = self.choices();
+        all.retain(|choice| choice.near.is_none());
         let last = |choice: &Choice| choice.groups[choice.groups.len() - 1];
-        let mut all = self.best(
+        self.best(
             threads,
-            alone,
+            all,
             |choice| std::slice::from_ref(&self.alone[last(choice)]),
             |choice| vec![self.alone[last(choice)].clone()],
-        );
+        )
+    }
+
+    /// The order that takes about the least room, among these and all with an order of the
+    /// last group for each square of another.
+    fn choose(&self, mut all: Tried, threads: usize) -> (usize, (Choice, Vec<Ways>)) {
+        let mut near = self.choices();
+        near.retain(|choice| choice.near.is_some());
         if all[0].0 >= WORTH && !near.is_empty() {
-            let two = |choice: &Choice| (last(choice), choice.groups[choice.near.expect("one")]);
+            let two = |choice: &Choice| {
+                let last = choice.groups[choice.groups.len() - 1];
+                (last, choice.groups[choice.near.expect("one")])
+            };
             let mut pairs: Vec<_> = near.iter().map(two).collect();
             pairs.sort_unstable();
             pairs.dedup();
@@ -242,8 +284,8 @@ impl<'a> Orders<'a> {
         let mut best = first(threads, all, 1, |(_, (choice, last))| {
             self.finder(choice, last).bytes(CLOSEST)
         });
-        let (_, (_, own)) = best.swap_remove(0);
-        own
+        let (bytes, (_, own)) = best.swap_remove(0);
+        (bytes, own)
     }
 
     /// The best of these, with about how many bytes each takes. The last group's
@@ -254,7 +296,7 @@ impl<'a> Orders<'a> {
         choices: Vec<Choice>,
         rough: impl Fn(&Choice) -> &'b [Ways] + Sync,
         exact: impl Fn(&Choice) -> Vec<Ways> + Sync,
-    ) -> Vec<(usize, (Choice, Vec<Ways>))> {
+    ) -> Tried {
         let finder = |choice: &Choice| self.finder(choice, rough(choice));
         let all = first(threads, choices, PACKED, |choice| finder(choice).bits());
         let all = all.into_iter().map(|(_, choice)| choice).collect();
@@ -363,7 +405,7 @@ impl Ways {
     }
 }
 
-/// By a value of the maker, that of a table.
+/// By a value of the maker, that of a table of lengths or outcomes.
 pub const TOLD: [u16; 256] = {
     let mut all = [0; 256];
     let mut value = 0;
@@ -505,7 +547,7 @@ impl Finder<'_> {
             };
             let value = |position: usize| {
                 let (value, worse) = self.known.of(position);
-                TOLD[usize::from(value)] | if worse { WORSE } else { 0 }
+                self.known.told[usize::from(value)] | if worse { WORSE } else { 0 }
             };
             if let Some(symmetry) = own().find_map(|(&way, outer)| outer.settles.get(way)) {
                 let symmetry = usize::from(*symmetry);
@@ -581,6 +623,8 @@ mod tests {
             let known = Known {
                 values: &values,
                 worse: &worse,
+                plain: &std::array::from_fn(|value| value as u8),
+                told: &TOLD,
             };
             let orders = Orders::new(&grid, known, 2);
             for choice in orders.choices().into_iter().step_by(step) {
@@ -609,7 +653,7 @@ mod tests {
                 continue;
             }
             // The one that is chosen is packed the same by any number of threads.
-            let (choice, last) = orders.choose(2);
+            let (_, (choice, last)) = orders.choose(orders.alone(2), 2);
             let finder = orders.finder(&choice, &last);
             let mut values = Vec::new();
             finder.read(0, finder.positions(), &mut values);

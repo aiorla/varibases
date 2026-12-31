@@ -1,10 +1,10 @@
 //! Makes tables.
 //!
 //! An ending is worked out from those that its captures and promotions lead to
-//! (`read`, `around`), 64 positions at a time (`grid`, `solve`), and then packed
-//! in the order that takes the least room (`arrange`), first the lengths of its
-//! wins and then only the outcomes. Where a win is long enough for the 50-move
-//! rule, the ending is worked out again by that rule, to tell which ones stand.
+//! (`read`, `around`), 64 positions at a time (`grid`, `solve`): first the lengths
+//! of its wins, and then by the 50-move rule which ones stand, and within how many
+//! half-moves the next capture or pawn's move comes. Each table is packed in the
+//! order that takes the least room (`arrange`).
 //!
 //! Endings of up to five pieces are worked on side by side, each on one thread.
 //! Larger ones take all threads, one after another. The games differ only in
@@ -35,7 +35,7 @@ use crate::tables::{Mapped, path};
 use crate::threads::{each, share};
 
 use around::{Around, Row, STALEMATE, Values};
-use arrange::Known;
+use arrange::{Known, TOLD};
 use grid::{BLOCK, Grid};
 use solve::solve;
 
@@ -55,12 +55,15 @@ fn before(value: u8) -> u8 {
     !value + u8::from(value >= DRAW && value != !LONGEST)
 }
 
-/// By the 50-move rule, a win is long only if the rule draws the game. One that
-/// stands counts as one in so many moves here, whatever it takes, and a cursed
-/// one as one in so many. So all else goes the same way as with lengths.
+/// By the 50-move rule, a value counts the half-moves up to the next capture,
+/// pawn's move or game's end instead. A win that the rule draws counts as the
+/// longest. All else goes the same way as with lengths. A table of outcomes
+/// doesn't tell the half-moves, so there a win that stands counts as one in so
+/// many.
 const STANDS: u8 = 1;
-const CURSED: u8 = 100;
+const CURSED: u8 = LONGEST;
 
+/// Whether the 50-move rule may draw a win or loss of this length.
 fn is_long(game: Game, value: u8) -> bool {
     match value {
         UNTOLD | DRAW => false,
@@ -70,43 +73,79 @@ fn is_long(game: Game, value: u8) -> bool {
 }
 
 /// What a value becomes for a table of outcomes: the length of a win or loss
-/// goes, and 0 moves stand for it, or 1 for a long one. In a table these have
-/// the values that `Wdl::of` reads.
-fn shorten(game: Game, value: u8) -> u8 {
-    let long = u8::from(is_long(game, value));
+/// goes, and 0 moves stand for it, or 1 for one that the 50-move rule draws. In a
+/// table these have the values that `Wdl::of` reads. Without `by_rule` the value is
+/// a length, and the rule draws what is long.
+fn shorten(game: Game, by_rule: bool, value: u8) -> u8 {
+    let drawn = u8::from(match by_rule {
+        true => [CURSED, !CURSED].contains(&value),
+        false => is_long(game, value),
+    });
     match value {
         UNTOLD | DRAW => value,
-        moves if moves < DRAW => long,
-        _ => !long,
+        moves if moves < DRAW => drawn,
+        _ => !drawn,
     }
 }
 
-/// A position's value by the 50-move rule, from its length and from the
-/// half-moves of its win or loss by the rule.
-fn by_rule(length: u8, half_moves: u8) -> u8 {
-    match half_moves {
-        // The rule draws the game, if it isn't a draw anyway.
-        DRAW => length,
-        0 | STALEMATE => half_moves,
-        won if won < DRAW => STANDS,
-        _ => !STANDS,
+/// What a value by the 50-move rule becomes for a `dtz` table, where it tells `wins` or
+/// losses: the half-moves, unless a look at the moves finds them. That the rule draws
+/// one is told by the outcomes.
+fn half_moves(game: Game, value: u8, wins: bool) -> u8 {
+    let (half_moves, soon) = if wins {
+        (value, game.soon())
+    } else {
+        (!value, game.soon() + 1)
+    };
+    if half_moves < CURSED && u16::from(half_moves) > soon {
+        half_moves
+    } else {
+        UNTOLD
+    }
+}
+
+/// By each value, what it becomes for a table of a kind, and what stands for that
+/// in the file. Where no length is long, outcomes come from lengths as well. In a
+/// `dtz` table `wins` are told, or losses.
+fn told(game: Game, kind: Kind, wins: bool) -> ([u8; 256], [u16; 256]) {
+    let plain = std::array::from_fn(|value| match kind {
+        Kind::Dtw => value as u8,
+        Kind::Wdl => shorten(game, true, value as u8),
+        Kind::Dtz => half_moves(game, value as u8, wins),
+    });
+    let told = plain.map(|value| match kind {
+        Kind::Dtz if value != UNTOLD => value.into(),
+        _ => TOLD[usize::from(value)],
+    });
+    (plain, told)
+}
+
+/// A position's value by the 50-move rule, from its length and from what the
+/// solver finds by the rule, which is a draw also where only the rule makes it one.
+/// It stays one where the length is `UNTOLD`, and no table tells it there either.
+fn by_rule(length: u8, found: u8) -> u8 {
+    match found {
+        DRAW if length < UNTOLD => CURSED,
+        DRAW if length > DRAW => !CURSED,
+        _ => found,
     }
 }
 
 /// Whether these two are of one position: the same side wins, and what the rule
-/// draws is long. A length from a table tells a stalemate as a draw.
+/// draws is long. A table tells a stalemate as a draw.
 fn agree(game: Game, length: u8, half_moves: u8) -> bool {
     match half_moves {
+        _ if length == UNTOLD => true,
         DRAW => length == DRAW || is_long(game, length),
-        STALEMATE => [STALEMATE, DRAW].contains(&length),
+        STALEMATE => length == DRAW,
         0 => length == 0,
         won if won < DRAW => (1..=LONGEST).contains(&length),
         _ => length > DRAW,
     }
 }
 
-/// The endings of so many pieces stay in memory once they are read. Larger ones
-/// go when no ending needs them.
+/// The lengths of endings of so many pieces stay in memory once they are read. All
+/// else goes when no ending needs it.
 const STAY: usize = 4;
 /// Endings of so many pieces are made side by side, each on one thread. A larger
 /// one takes all threads, and most of its values are in files.
@@ -184,8 +223,8 @@ type Cell = OnceLock<Result<Values, String>>;
 struct Left {
     /// The squares that it has to tell.
     told: [Vec<u64>; 2],
-    /// Where it may tell anything worse, by kind of table.
-    worse: [[Vec<u64>; 2]; 2],
+    /// By kind of table, where it may tell anything worse. In `dtz` that is nowhere.
+    worse: [[Vec<u64>; 2]; 3],
 }
 
 /// The tables of a folder, and the values of those in use.
@@ -272,7 +311,7 @@ impl Store {
         let cell = cell.upgrade().unwrap_or_else(|| {
             let new = Arc::new(Cell::new());
             *cell = Arc::downgrade(&new);
-            if pieces(counts) <= STAY {
+            if pieces(counts) <= STAY && kind == Kind::Dtw {
                 self.kept
                     .lock()
                     .expect("no panic while it is held")
@@ -358,7 +397,7 @@ impl Store {
             self.work_out(&grid, &next, None, threads)?
         };
         let mut solved = started.elapsed();
-        let mut left = self.leave_out(&grid, &next, &own, threads);
+        let mut left = self.leave_out(&grid, &next, &own, false, threads);
         drop(next);
         let [win, loss] = longest(&grid, &own, threads);
         if win == LONGEST {
@@ -367,11 +406,27 @@ impl Store {
                 name(&counts)
             ));
         }
-        let mut outcomes = None;
-        if lacks[1] && [win, !loss].iter().any(|&value| is_long(self.game, value)) {
+        // Each table is written as soon as it can be, and then goes what no other
+        // needs, as packing takes the most time.
+        let mut written = Vec::new();
+        let mut write = |kind: Kind, own: &[MmapMut; 2], left: &Left| {
+            if lacks[kind as usize] {
+                let bytes = self.write(&grid, kind, own, left, threads)?;
+                written.push(format!("{bytes} bytes for {}", kind.word()));
+            }
+            Ok::<_, String>(())
+        };
+        finish(&grid, &mut own, &left.told, threads);
+        write(Kind::Dtw, &own, &left)?;
+        // Where no win is long, the lengths tell the outcomes.
+        let long = [win, !loss].iter().any(|&value| is_long(self.game, value));
+        if !long {
+            write(Kind::Wdl, &own, &left)?;
+        }
+        if lacks[1] && long || lacks[2] {
             let began = Instant::now();
             if pieces(&counts) > self.together && grid.slices == 1 && !known {
-                // The lengths wait in files, so that the outcomes get their memory.
+                // The lengths wait in files, so that what follows gets their memory.
                 for own in &mut own {
                     let mut waits = self.room(&counts, grid.positions())?;
                     waits.copy_from_slice(own);
@@ -379,48 +434,50 @@ impl Store {
                 }
             }
             let next = self.next(self.game.next(&counts), Kind::Wdl, threads)?;
-            let ruled = self.work_out(&grid, &next, Some(&own), threads)?;
+            let mut ruled = self.work_out(&grid, &next, Some(&own), threads)?;
             solved += began.elapsed();
-            [_, left.worse[1]] = self.leave_out(&grid, &next, &ruled, threads).worse;
-            outcomes = Some(ruled);
-        }
-
-        let mut written = Vec::new();
-        if lacks[0] {
-            finish(&grid, &mut own, &left.told, threads, |value| value);
-            let bytes = self.write(&grid, Kind::Dtw, &own, &left.worse[0], threads)?;
-            written.push(format!("{bytes} bytes for lengths"));
-        }
-        if lacks[1] {
-            let mut own = outcomes.unwrap_or(own);
-            let short = |value| shorten(self.game, value);
-            finish(&grid, &mut own, &left.told, threads, short);
-            let bytes = self.write(&grid, Kind::Wdl, &own, &left.worse[1], threads)?;
-            written.push(format!("{bytes} bytes for outcomes"));
+            drop(own);
+            if lacks[1] && long {
+                let by_rule = self.leave_out(&grid, &next, &ruled, true, threads);
+                [_, left.worse[1], _] = by_rule.worse;
+            }
+            drop(next);
+            finish(&grid, &mut ruled, &left.told, threads);
+            if long {
+                write(Kind::Wdl, &ruled, &left)?;
+            }
+            write(Kind::Dtz, &ruled, &left)?;
         }
         println!(
             "{} {} positions, a win in {win} at most, {}, {:.1} s to solve, {:.1} s in all",
             name(&counts),
             2 * grid.positions(),
-            written.join(" and "),
+            written.join(", "),
             solved.as_secs_f64(),
             started.elapsed().as_secs_f64()
         );
         Ok(())
     }
 
-    /// What a table may leave out of an ending with these values. `next` is by
-    /// tables of the same kind as they are.
-    fn leave_out(&self, grid: &Grid, next: &Next, own: &[MmapMut; 2], threads: usize) -> Left {
+    /// What a table may leave out of an ending with these values, which are lengths
+    /// or `by_rule`. `next` is by tables of the same kind as they are.
+    fn leave_out(
+        &self,
+        grid: &Grid,
+        next: &Next,
+        own: &[MmapMut; 2],
+        by_rule: bool,
+        threads: usize,
+    ) -> Left {
         let (around, width) = (next.around(), grid.width());
         let none = || [(); 2].map(|()| vec![0; grid.slices * grid.rows]);
         let mut left = Left {
             told: none(),
-            worse: [none(), none()],
+            worse: [none(), none(), none()],
         };
         let Left {
             told,
-            worse: [lengths, outcomes],
+            worse: [lengths, outcomes, _],
         } = &mut left;
         for side in 0..2 {
             let told = told[side].chunks_mut(BLOCK);
@@ -438,7 +495,7 @@ impl Store {
                         if let Some(spot) = grid.spot(block * BLOCK + i) {
                             let row = Row::new(grid, &spot, side);
                             let settled;
-                            (*told, settled) = around.leave_out(&row, values);
+                            (*told, settled) = around.leave_out(&row, values, by_rule);
                             // In Antichess there is never any, and what stays
                             // unwritten takes no memory.
                             if settled != [0; 2] {
@@ -453,21 +510,49 @@ impl Store {
     }
 
     /// Writes a table of an ending from its values with each side to move, on so
-    /// many threads. `worse`: where it may tell anything worse. Gives its size.
+    /// many threads. Gives its size.
     fn write(
         &self,
         grid: &Grid,
         kind: Kind,
         own: &[MmapMut; 2],
-        worse: &[Vec<u64>; 2],
+        left: &Left,
         threads: usize,
     ) -> Result<usize, String> {
-        let own = [0, 1].map(|side| Known {
-            values: &own[side],
-            worse: &worse[side],
-        });
-        let sides = arrange::pack(grid, own, threads);
-        let bytes = file(self.game.word(), &grid.counts, kind, &sides);
+        let told = [true, false].map(|wins| told(self.game, kind, wins));
+        let known = |side: usize, wins: bool| {
+            let (plain, told) = &told[usize::from(!wins)];
+            Known {
+                values: &own[side],
+                worse: &left.worse[kind as usize][side],
+                plain,
+                told,
+            }
+        };
+        // Where both sides have the same pieces, the first is always the one to move.
+        let alike = grid.counts[0] == grid.counts[1];
+        let mut sides = Vec::new();
+        for side in 0..if alike { 1 } else { 2 } {
+            if kind != Kind::Dtz {
+                let (_, packed) = arrange::pack(grid, &[known(side, true)], threads);
+                sides.push((0, packed));
+                continue;
+            }
+            // A side's wins, at its own turns or as the other's losses.
+            let other = if alike { side } else { 1 - side };
+            let either = [(side, true), (other, false)];
+            let all = either.map(|(to_move, wins)| known(to_move, wins));
+            // Where one of these has nothing to tell, the other follows from the moves.
+            if all.iter().all(|known| known.tells(threads)) {
+                let (which, packed) = arrange::pack(grid, &all, threads);
+                let (to_move, wins) = either[which];
+                sides.push((1 << (2 * to_move + usize::from(!wins)), packed));
+            }
+        }
+        sides.sort_by_key(|&(bit, _)| bit);
+        let has = sides.iter().map(|&(bit, _)| bit).sum();
+        let sides: Vec<_> = sides.into_iter().map(|(_, packed)| packed).collect();
+        let bytes = file(self.game.word(), &grid.counts, kind, has, &sides);
         let path = self.path(&grid.counts, kind);
         let part = path.with_extension("part");
         // It gets its name once it is whole on the disk, as another run makes
@@ -598,15 +683,9 @@ fn longest(grid: &Grid, own: &[MmapMut; 2], threads: usize) -> [u8; 2] {
     longest.map(AtomicU8::into_inner)
 }
 
-/// Makes of an ending's values those for a table, which tells the squares `told`
-/// of each row.
-fn finish(
-    grid: &Grid,
-    own: &mut [MmapMut; 2],
-    told: &[Vec<u64>; 2],
-    threads: usize,
-    each: impl Fn(u8) -> u8 + Sync,
-) {
+/// Leaves of an ending's values those that a table tells, the squares `told` of
+/// each row.
+fn finish(grid: &Grid, own: &mut [MmapMut; 2], told: &[Vec<u64>; 2], threads: usize) {
     let width = grid.width();
     for (own, told) in own.iter_mut().zip(told) {
         let blocks = own.chunks_mut(BLOCK * width).zip(told.chunks(BLOCK));
@@ -616,7 +695,7 @@ fn finish(
                     *value = match *value {
                         _ if told >> square & 1 == 0 => UNTOLD,
                         STALEMATE => DRAW,
-                        value => each(value),
+                        value => value,
                     };
                 }
             }
@@ -643,18 +722,22 @@ impl Next {
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
-    use shakmaty::Bitboard;
+    use shakmaty::variant::VariantPosition;
+    use shakmaty::{Bitboard, EnPassantMode, Position, Square};
 
     use super::*;
     use crate::check::check;
-    use crate::reader::Wdl;
-    use crate::tables::{Tables, held};
+    use crate::pack::{FREE, Packer};
+    use crate::reader::{Side, Table, Wdl};
+    use crate::tables::{LATE, Tables, held};
+    use crate::unpack::unpack;
 
     /// Tables made anew follow from the rules, and don't depend on the number
     /// of threads or on whether these work on one ending together, nor on the
     /// machine. A change to what the maker or the packer chooses changes the
-    /// checksum of them all.
-    fn made(game: Game, words: &[&str], count: usize, checksum: &str) {
+    /// checksums, one of all lengths and outcomes and one of all half-moves. Gives a
+    /// folder with these tables.
+    fn made(game: Game, words: &[&str], count: usize, checksums: [&str; 2]) -> PathBuf {
         let ways = [(3, TOGETHER), (5, 1)];
         let sets = each(ways.len(), &ways, |&(threads, together)| {
             let (word, id) = (game.word(), std::process::id());
@@ -678,21 +761,153 @@ mod tests {
                 (path.file_name().unwrap().to_owned(), bytes)
             });
             let files: BTreeMap<_, _> = files.collect();
-            // Windows removes no folder while the store maps files of it.
-            drop(store);
-            std::fs::remove_dir_all(&dir).unwrap();
-            files
+            (dir, files)
         });
-        assert_eq!(sets[0].len(), 2 * count);
-        assert!(sets[0] == sets[1]);
-        let mut all = Sha256::new();
-        sets[0].values().for_each(|bytes| all.update(bytes));
-        let all: Vec<_> = all
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert_eq!(all.concat(), checksum);
+        let [(dir, files), (other, same)] = &sets[..] else {
+            unreachable!("two ways");
+        };
+        assert_eq!(files.len(), Kind::ALL.len() * count);
+        assert!(files == same);
+        std::fs::remove_dir_all(other).unwrap();
+        let mut all = [Sha256::new(), Sha256::new()];
+        for (name, bytes) in files {
+            let half_moves = name.to_str().unwrap().ends_with(".dtz.vbt");
+            all[usize::from(half_moves)].update(bytes);
+            if half_moves {
+                // It holds nothing else, also where it may tell anything.
+                for side in &Table::open(bytes).unwrap().sides {
+                    let values = unpack(bytes, side, 0, |value| value);
+                    let told = |&value: &u16| (1..LATE).contains(&value);
+                    assert!(values.iter().all(told), "{name:?}");
+                }
+            }
+        }
+        let all = all.map(|all| {
+            let digits = all.finalize();
+            let digits: Vec<_> = digits.iter().map(|byte| format!("{byte:02x}")).collect();
+            digits.concat()
+        });
+        assert_eq!(all, checksums);
+        dir.clone()
+    }
+
+    /// The least half-moves that a move of a side that wins takes, or the most of one that
+    /// loses, by those of the positions that they lead to, if `then` tells them.
+    fn by_moves(
+        tables: &Tables,
+        pos: &VariantPosition,
+        wins: bool,
+        then: impl Fn(&VariantPosition) -> Option<u16>,
+    ) -> Option<u16> {
+        let each = pos.legal_moves().into_iter().filter_map(|m| {
+            let mut after = pos.clone();
+            after.play_unchecked(m);
+            let stands = !wins || tables.look::<Wdl>(&after).unwrap() == Wdl::Loss;
+            stands.then(|| match m.is_zeroing() {
+                true => Some(1),
+                false => then(&after).map(|then| then + 1),
+            })
+        });
+        if wins {
+            each.flatten().min()
+        } else {
+            each.collect::<Option<Vec<_>>>()?.into_iter().max()
+        }
+    }
+
+    /// The half-moves of a win or a loss, if they are no more than `most`.
+    fn within(tables: &Tables, pos: &VariantPosition, wins: bool, most: u16) -> Option<u16> {
+        if tables.game.ended(pos, &pos.legal_moves()).is_some() {
+            return Some(0);
+        }
+        let then = |after: &_| within(tables, after, !wins, most - 1);
+        (most > 0).then(|| by_moves(tables, pos, wins, then))?
+    }
+
+    /// The reader finds half-moves as the format's page says, whichever turns a table has.
+    /// Here it tells 77 for each, and 4 of 7 wins and losses in the ending's outcomes are
+    /// now such that the 50-move rule draws. So it shows which ones come from the moves,
+    /// and that no win goes by a blessed loss.
+    fn reads_half_moves(game: Game, dir: &Path, ending: &str) {
+        let counts = named(game, ending).unwrap()[0];
+        let [outcomes, half_moves] =
+            [Kind::Wdl, Kind::Dtz].map(|kind| path(game, dir, &counts, kind));
+        let bytes = std::fs::read(&outcomes).unwrap();
+        let sides = Table::open(&bytes).unwrap().sides;
+        let write = |path, kind, has, values: &dyn Fn(&Side) -> Vec<u16>| {
+            let packed = |side| vec![Packer::default().pack(&values(side))];
+            let sides = sides.iter().map(|side| (side.order.clone(), packed(side)));
+            let bytes = file(game.word(), &counts, kind, has, &sides.collect::<Vec<_>>());
+            std::fs::write(path, bytes).unwrap();
+        };
+        write(&outcomes, Kind::Wdl, 0, &|side| {
+            let values = unpack(&bytes, side, 0, |value| value);
+            let each = values.into_iter().enumerate();
+            let each = each.map(|(at, value)| match value {
+                1 | 2 if at % 7 > 2 => value + 2,
+                _ => value,
+            });
+            each.collect()
+        });
+        let grid = Grid::new(counts);
+        // How many are told by a look at the moves, by the table, by the moves that it tells,
+        // and not at all.
+        let mut seen = [0; 4];
+        for (has, winners) in [(0b0101, true), (0b1010, false)] {
+            write(&half_moves, Kind::Dtz, has, &|side| {
+                vec![77; side.order.positions()]
+            });
+            let tables = Tables::open(game, dir).unwrap();
+            let mut compare = |pos: &VariantPosition| {
+                let outcome: Wdl = tables.look(pos).unwrap();
+                let wins = outcome == Wdl::Win;
+                let alone =
+                    |pos: &_, wins| within(&tables, pos, wins, game.soon() + u16::from(!wins));
+                let own = |pos: &_, wins| alone(pos, wins).or((wins == winners).then_some(77));
+                let expected = match outcome {
+                    Wdl::Draw => Some(None),
+                    Wdl::CursedWin | Wdl::BlessedLoss => Some(Some(LATE)),
+                    _ => {
+                        let found = own(pos, wins);
+                        let found = found
+                            .or_else(|| by_moves(&tables, pos, wins, |after| own(after, !wins)));
+                        seen[match found {
+                            Some(77) => 1,
+                            Some(78) => 2,
+                            Some(_) => 0,
+                            None => 3,
+                        }] += 1;
+                        found.map(Some)
+                    }
+                };
+                assert_eq!(tables.half_moves(pos).ok(), expected, "{has:#b} {pos:?}");
+            };
+            for (at, to_move) in (0..grid.positions())
+                .step_by(17)
+                .flat_map(|at| [(at, 0), (at, 1)])
+            {
+                let square = Square::new((at % 64) as u32);
+                let spot = grid
+                    .spot(at / 64)
+                    .filter(|spot| !spot.taken.contains(square));
+                let place = spot.map(|spot| grid.with(&spot.place, square));
+                let Some(Some(pos)) =
+                    place.map(|place| game.position(grid::setup(&place, to_move)).unwrap())
+                else {
+                    continue;
+                };
+                compare(&pos);
+                // A pawn's double step may be taken in passing.
+                for m in pos.legal_moves() {
+                    let mut after = pos.clone();
+                    after.play_unchecked(m);
+                    if after.ep_square(EnPassantMode::Legal).is_some() {
+                        compare(&after);
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&seen| seen > 50), "{seen:?}");
     }
 
     /// Endings with alike pieces, with pawns of one side and of both, whose best
@@ -701,15 +916,25 @@ mod tests {
     /// of the five that it promotes to.
     #[test]
     fn antichess_tables_follow_from_the_rules() {
-        let checksum = "551d27aca9ff21b575624e4bd9edeb5637f6b3dd849a95b920a72cccfae2df2e";
-        made(Game::Antichess, &["2", "NPvP"], 21 + 6 * 6, checksum);
+        let checksums = [
+            "551d27aca9ff21b575624e4bd9edeb5637f6b3dd849a95b920a72cccfae2df2e",
+            "30d4c036e03d1cdb49106969e05f140eb9b1a59608ead1207543611e43d82d74",
+        ];
+        let dir = made(Game::Antichess, &["2", "NPvP"], 21 + 6 * 6, checksums);
+        reads_half_moves(Game::Antichess, &dir, "NPvP");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Mates, stalemates, and kings next to each other.
     #[test]
     fn atomic_tables_follow_from_the_rules() {
-        let checksum = "f204882a2693bb174a22697324b8122bfa61a8e54e4043253688012fb3675a9a";
-        made(Game::Atomic, &["3"], 5, checksum);
+        let checksums = [
+            "f204882a2693bb174a22697324b8122bfa61a8e54e4043253688012fb3675a9a",
+            "07f40f2432a917cb09282fcbd997cb149caa1ca4deeeaca71d1d61ba1d5e06db",
+        ];
+        let dir = made(Game::Atomic, &["3"], 5, checksums);
+        reads_half_moves(Game::Atomic, &dir, "KPvK");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The values read back from a table are those that a reader finds, though
@@ -727,7 +952,7 @@ mod tests {
             let tables = Tables::open(game, &dir).unwrap();
             for to_move in 0..2 {
                 let read = |kind| store.read(&ending[0], to_move, kind, 1).unwrap();
-                let [lengths, outcomes] = Kind::ALL.map(read);
+                let [lengths, outcomes] = [Kind::Dtw, Kind::Wdl].map(read);
                 let grid = &lengths.grid;
                 let next = store.next(game.next(&ending[0]), Kind::Dtw, 1).unwrap();
                 let solved = store.work_out(grid, &next, None, 1).unwrap();
@@ -753,8 +978,8 @@ mod tests {
                         };
                         let at = 64 * row + square as usize;
                         assert_eq!(lengths.values[at], found, "{pos:?}");
-                        let short = [outcomes.values[at], found].map(|value| shorten(game, value));
-                        assert_eq!(short[0], short[1], "{pos:?}");
+                        let outcome = shorten(game, true, outcomes.values[at]);
+                        assert_eq!(outcome, shorten(game, false, found), "{pos:?}");
                         seen += 1;
                     }
                 }
@@ -765,8 +990,8 @@ mod tests {
         }
     }
 
-    /// Files that are gone come back as they were, and outcomes also from the
-    /// lengths that are there.
+    /// Files that are gone come back as they were, and outcomes and half-moves also
+    /// from the lengths that are there.
     #[test]
     fn makes_what_is_missing() {
         let dir = std::env::temp_dir().join(format!("make-missing-{}", std::process::id()));
@@ -775,11 +1000,13 @@ mod tests {
         let run = || make(game, &dir, named(game, "KvP").unwrap(), 1).unwrap();
         run();
         // The pawn, and the five that it promotes to.
-        assert_eq!(held(game, &dir).unwrap().len(), 2 * 6);
+        assert_eq!(held(game, &dir).unwrap().len(), 3 * 6);
         let gone = [
             ("KvP", Kind::Wdl),
+            ("KvP", Kind::Dtz),
             ("KvR", Kind::Dtw),
             ("KvQ", Kind::Wdl),
+            ("KvB", Kind::Dtz),
             ("KvK", Kind::Wdl),
         ];
         let files = gone.map(|(text, kind)| path(game, &dir, &named(game, text).unwrap()[0], kind));
@@ -794,7 +1021,8 @@ mod tests {
     }
 
     /// Of an ending's wins and losses of more than 100 half-moves, the 50-move
-    /// rule leaves as many as in Syzygy's tables.
+    /// rule leaves as many as in Syzygy's tables. By this rule each position without
+    /// a capture is worth what its best move leads to, a half-move later.
     #[test]
     fn the_rule_draws_what_comes_too_late() {
         let dir = std::env::temp_dir().join(format!("make-rule-{}", std::process::id()));
@@ -811,46 +1039,103 @@ mod tests {
             let lengths = work_out(Kind::Dtw, None).unwrap();
             let outcomes = work_out(Kind::Wdl, Some(&lengths)).unwrap();
             let [mut won, mut lost] = [[0; 2]; 2];
-            let both = lengths.iter().zip(&outcomes);
-            for (length, outcome) in both.flat_map(|(one, other)| one.iter().zip(&other[..])) {
-                let (length, outcome) = (*length, *outcome);
-                let drawn = is_long(game, outcome);
+            let mut seen = 0;
+            for (at, side) in (0..grid.positions()).flat_map(|at| [(at, 0), (at, 1)]) {
+                let (length, outcome) = (lengths[side][at], outcomes[side][at]);
                 if is_long(game, length) {
                     let all = if length < DRAW { &mut won } else { &mut lost };
-                    all[usize::from(drawn)] += 1;
+                    all[usize::from([CURSED, !CURSED].contains(&outcome))] += 1;
                     assert_eq!(length < DRAW, outcome < DRAW);
                 } else {
-                    assert_eq!(shorten(game, length), shorten(game, outcome));
+                    let [length, outcome] = [(false, length), (true, outcome)]
+                        .map(|(by_rule, value)| shorten(game, by_rule, value));
+                    assert_eq!(length, outcome);
+                    if at % 97 > 0 {
+                        continue;
+                    }
                 }
+                let Some(spot) = grid.spot(at / 64).filter(|_| threads == 1) else {
+                    continue;
+                };
+                let square = Square::new((at % 64) as u32);
+                if spot.taken.contains(square) {
+                    continue;
+                }
+                let setup = grid::setup(&grid.with(&spot.place, square), side);
+                let pos = game.position(setup).unwrap().unwrap();
+                let moves = pos.legal_moves();
+                if moves[0].is_capture() {
+                    continue;
+                }
+                let later = moves.iter().map(|&m| {
+                    let mut after = pos.clone();
+                    after.play_unchecked(m);
+                    let at = grid.position(&grid::place(after.board()), false);
+                    let worth = |half_moves| {
+                        if half_moves < 100 {
+                            half_moves + 1
+                        } else {
+                            CURSED
+                        }
+                    };
+                    match outcomes[1 - side][at] {
+                        DRAW => DRAW,
+                        won if won < DRAW => !worth(won),
+                        lost => worth(!lost),
+                    }
+                });
+                assert_eq!(outcome, later.min().unwrap(), "{pos:?}");
+                seen += 1;
             }
             assert_eq!([won, lost], [[157, 8], [187, 13]]);
+            assert!(threads > 1 || seen > 10_000, "{seen}");
         }
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Without its length a win or loss has the outcome that this comes down to.
-    /// By the 50-move rule, those that are left long are drawn.
+    /// Without its length a win or loss has the outcome that this comes down to. By
+    /// the 50-move rule only the longest are drawn, and `dtz` tells the half-moves of
+    /// wins or of losses.
     #[test]
-    fn outcomes_follow_from_the_lengths() {
-        let told = |value: u8| arrange::TOLD[usize::from(value)];
+    fn tables_tell_what_the_values_stand_for() {
         for game in Game::ALL {
+            let of = |kind, wins, value: u8| told(game, kind, wins).1[usize::from(value)];
+            let [lengths, outcomes] =
+                [Kind::Dtw, Kind::Wdl].map(|kind| move |value| of(kind, true, value));
             for value in (0..=u8::MAX).filter(|&value| value != UNTOLD) {
-                let length = Dtw::of(told(value));
-                let expected = match (length, game.is_long(length)) {
+                let length = Dtw::of(lengths(value));
+                let long = game.is_long(length);
+                let expected = match (length, long) {
                     (Dtw::Win(_), false) => Wdl::Win,
                     (Dtw::Win(_), true) => Wdl::CursedWin,
                     (Dtw::Draw, _) => Wdl::Draw,
                     (Dtw::Loss(_), true) => Wdl::BlessedLoss,
                     (Dtw::Loss(_), false) => Wdl::Loss,
                 };
-                let outcome = Wdl::of(told(shorten(game, value)));
-                assert_eq!(outcome, expected, "{length:?}");
+                let short = TOLD[usize::from(shorten(game, false, value))];
+                assert_eq!(Wdl::of(short), expected, "{length:?}");
+                assert!(long || outcomes(value) == short, "{length:?}");
             }
-            assert_eq!(shorten(game, UNTOLD), UNTOLD);
-            let kinds = [STANDS, !STANDS, CURSED, !CURSED, before(CURSED)];
-            let long = kinds.map(|value| is_long(game, value));
-            assert_eq!(long, [false, false, true, true, true]);
+            let values = [0, STANDS, 100, CURSED, DRAW, !CURSED, !100, !STANDS, !0];
+            assert_eq!(values.map(outcomes), [1, 1, 1, 3, 0, 4, 2, 2, 2]);
+            // A look at the moves finds the least half-moves. All others are told once.
+            for half_moves in (0..=100).chain([CURSED]) {
+                let told = |wins| [half_moves, !half_moves].map(|own| of(Kind::Dtz, wins, own));
+                let own = |soon| match u16::from(half_moves) {
+                    own if (soon + 1..LATE).contains(&own) => own,
+                    _ => FREE,
+                };
+                let (win, loss) = (own(game.soon()), own(game.soon() + 1));
+                assert_eq!([true, false].map(told), [[win, FREE], [FREE, loss]]);
+            }
+            for value in [UNTOLD, DRAW] {
+                assert_eq!(
+                    [true, false].map(|wins| of(Kind::Dtz, wins, value)),
+                    [FREE; 2]
+                );
+            }
+            assert_eq!([lengths(UNTOLD), outcomes(UNTOLD)], [FREE; 2]);
         }
     }
 
@@ -861,6 +1146,7 @@ mod tests {
         assert_eq!([0, 1, 125, LONGEST].map(before), [255, 254, 130, !LONGEST]);
         assert_eq!([255, 254, 130, !LONGEST].map(before), [1, 2, 126, LONGEST]);
         assert_eq!(before(DRAW), DRAW);
+        assert_eq!([CURSED, !CURSED].map(before), [!CURSED, CURSED]);
     }
 
     #[test]

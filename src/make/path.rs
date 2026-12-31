@@ -116,6 +116,7 @@ fn columns(
                 true => (UNTOLD, false),
                 false => known.of(grid.position(&place, false)),
             };
+            let value = known.plain[usize::from(value)];
             best.push(value);
             worst.push(if worse { u8::MAX } else { value });
         }
@@ -179,6 +180,7 @@ fn shorten(apart: &Apart, mut tour: Vec<usize>) -> (u32, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::make::arrange::TOLD;
     use crate::reader::counts;
 
     /// Two squares differ where both have a value and none would do for both.
@@ -220,6 +222,8 @@ mod tests {
             let known = Known {
                 values: &values,
                 worse: &vec![0; grid.slices * grid.rows],
+                plain: &std::array::from_fn(|value| value as u8),
+                told: &TOLD,
             };
             let care = Care {
                 places: 8192,

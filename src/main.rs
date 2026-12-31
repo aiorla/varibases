@@ -5,29 +5,31 @@ use std::path::Path;
 
 use shakmaty::fen::Fen;
 use shakmaty::variant::VariantPosition;
-use shakmaty::{CastlingMode, Move, Position, Setup};
+use shakmaty::{CastlingMode, Position, Setup};
 
 use varibases::check::check;
 use varibases::make::{make, named};
 use varibases::reader::{Dtw, Wdl, name};
-use varibases::rules::Game;
-use varibases::tables::{Tables, Told, held};
+use varibases::rules::{COUNT, Game};
+use varibases::tables::{LATE, Tables, Told, held};
 
 const USAGE: &str = "\
-Endgame tablebases for chess variants. An ending has two tables: dtw tells in how
-many moves a side wins, and wdl only who wins, by the 50-move rule.
+Endgame tablebases for chess variants. An ending has three tables: dtw tells in how
+many moves a side wins, wdl only who wins, by the 50-move rule, and dtz how soon a
+capture or pawn's move can come that keeps a win from this rule.
 
 varibases make GAME DIR ENDING... [--threads N]
     Makes the tables of the endings in a folder, and of all that they lead to,
     but those that it holds already.
 varibases check GAME DIR [ENDING...] [--positions N] [--threads N]
-    Checks a folder's tables, or those of the endings: dtw against the rules, and
-    wdl against dtw, or against the moves where the 50-move rule matters. It takes
-    N positions from all over each with each side to move, 20,000 by default. With
-    0 it only checks that the files are whole.
+    Checks a folder's tables, or those of the endings: dtw against the rules, wdl
+    against dtw, or against the moves where the 50-move rule matters, and dtz
+    against the moves. It takes N positions from all over each with each side to
+    move, 20,000 by default. With 0 it only checks that the files are whole.
 varibases probe GAME DIR FEN
     Says how a position ends and what each move leads to, by the wdl tables if a
-    dtw one is missing.
+    dtw one is missing. With dtz tables it also goes by the FEN's count of
+    half-moves for the 50-move rule.
 
 A game is antichess or atomic. An ending is a name such as KRPvK. 4 stands for
 all endings of up to four pieces, and 4vK for up to four pieces against a king.";
@@ -143,12 +145,6 @@ fn probe(game: Game, dir: &Path, fen: &str) -> Result<(), String> {
         Dtw::Draw => "draw".into(),
         Dtw::Loss(moves) => format!("loss in {moves}"),
     });
-    let lengths = lengths.map(|mut lines| {
-        if let Ok(Wdl::CursedWin | Wdl::BlessedLoss) = tables.look(&position) {
-            lines[0] += ", a draw by the 50-move rule";
-        }
-        lines
-    });
     let all = lengths.or_else(|error| {
         let outcomes = lines(&tables, &position, |outcome| match outcome {
             Wdl::Win => "win".into(),
@@ -163,24 +159,47 @@ fn probe(game: Game, dir: &Path, fen: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What the tables of a kind tell of a position, and then of each move.
+/// What the tables of a kind tell of a position, and then of each move, with what
+/// the 50-move rule makes of it as far as other tables tell that.
 fn lines<T: Told>(
     tables: &Tables,
     position: &VariantPosition,
     text: impl Fn(T) -> String,
 ) -> Result<Vec<String>, String> {
-    let own = text(tables.look(position)?);
+    let draw = T::of_length(Dtw::Draw);
+    let late = |half_moves: u16| position.halfmoves().saturating_add(half_moves.into()) > COUNT;
+    let line = |told: T, half_moves: Option<u16>| {
+        let mut line = text(told);
+        if let Some(half_moves) = half_moves.filter(|_| told != draw) {
+            if half_moves < LATE {
+                line += &format!(", dtz {half_moves}");
+            }
+            if late(half_moves) {
+                line += ", a draw by the 50-move rule";
+            }
+        }
+        line
+    };
+    let own = tables.look(position)?;
+    let half_moves = tables.half_moves(position).unwrap_or_else(|_| {
+        // Outcomes alone tell it with the count at zero.
+        let outcome = tables.look(position);
+        matches!(outcome, Ok(Wdl::CursedWin | Wdl::BlessedLoss)).then_some(LATE)
+    });
     let moves = position.legal_moves().into_iter().map(|m| {
         let mut after = position.clone();
         after.play_unchecked(m);
-        Ok((m, tables.look::<T>(&after)?.before()))
+        let told = tables.look::<T>(&after)?.before();
+        Ok((m, told, tables.half_moves_by(m, &after).ok()))
     });
     let mut moves = moves.collect::<Result<Vec<_>, String>>()?;
-    moves.sort_by_key(|&(_, told)| Reverse(told.worth()));
-    let line =
-        |(m, told): (Move, T)| format!("{} {}", m.to_uci(CastlingMode::Standard), text(told));
-    Ok([own]
-        .into_iter()
-        .chain(moves.into_iter().map(line))
-        .collect())
+    moves.sort_by_key(|&(_, told, half_moves)| {
+        let drawn = half_moves.is_some_and(late);
+        Reverse(if drawn { draw } else { told }.worth())
+    });
+    let moves = moves.into_iter().map(|(m, told, half_moves)| {
+        let uci = m.to_uci(CastlingMode::Standard);
+        format!("{uci} {}", line(told, half_moves))
+    });
+    Ok([line(own, half_moves)].into_iter().chain(moves).collect())
 }

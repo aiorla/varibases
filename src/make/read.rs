@@ -54,6 +54,7 @@ pub fn read(
             Wdl::BlessedLoss => !CURSED,
             Wdl::Loss => !STANDS,
         },
+        Kind::Dtz => unreachable!("no ending is worked out from these"),
     };
     let places = Places::new(&side.order, grid);
     let width = grid.width();

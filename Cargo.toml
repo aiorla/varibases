@@ -1,6 +1,6 @@
 [package]
 name = "varibases"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Endgame tablebases for chess variants, and the program that makes them. Supports Antichess and Atomic."
@@ -9,11 +9,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 memmap2 = "0.9"
 sha2 = { version = "0.11.1", default-features = false }
-shakmaty = { version = "=0.30.3", features = ["variant"] }
-
-# Published 0.30.3 panics on Crazyhouse positions with over 450 legal moves.
-[patch.crates-io]
-shakmaty = { git = "https://github.com/niklasf/shakmaty", rev = "0eee17887bfc60085243d683cd41a71f87f1e18d" }
+shakmaty = { version = "=0.31.0", features = ["variant"] }
 
 [profile.release]
 debug = false

@@ -10,8 +10,9 @@ export LC_ALL=C
 usage() {
   echo "usage: sh download.sh GAME DIR KIND PIECES
 
-GAME is antichess or atomic. KIND is dtw, for the moves to a win, or wdl, for
-who wins. The tables are those of all endings of up to so many PIECES, from 2
+GAME is antichess or atomic. KIND is dtw, for the moves to a win, wdl, for who
+wins, or dtz, for the half-moves to a capture or pawn's move, which needs wdl
+beside it. The tables are those of all endings of up to so many PIECES, from 2
 to 5." >&2
   exit 2
 }
@@ -26,11 +27,11 @@ game=$1 dir=$2 kind=$3 pieces=$4
 # A game's list has the SHA-256, the size and the name of each of its tables.
 # This is the SHA-256 of the list itself.
 case $game in
-  antichess) digest=96c2ba0cbe8e86e1fe0be16b8cbe9cee097d3638efba93d846bf8f78adec6085 ;;
-  atomic) digest=06db3cc90ee2a88d70e5dd32ee4db326f42636fa0922ce424662e1a606612497 ;;
+  antichess) digest=fe56adf4cfd5960e84662aa34c60495e15fdee46e1e46f7386212c648923b1ae ;;
+  atomic) digest=5da1656408233d51e27076d7b9ad02c3b0504a279140c9c8373e0e55c1adee78 ;;
   *) usage ;;
 esac
-case $kind in dtw | wdl) ;; *) usage ;; esac
+case $kind in dtw | wdl | dtz) ;; *) usage ;; esac
 case $pieces in [2-5]) ;; *) usage ;; esac
 from=${VARIBASES_TABLES:-https://tables.solvedchess.com/v1}
 from=${from%/}

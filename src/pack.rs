@@ -526,10 +526,17 @@ pub fn squares(group: Group, places: &Places) -> Vec<u8> {
 }
 
 /// The bytes of a table: for each side to move, the order of its positions and
-/// its parts.
-pub fn file(game: &str, counts: &Counts, kind: Kind, sides: &[(Order, Vec<Packed>)]) -> Vec<u8> {
-    let (ending, kind) = (name(counts), kind.word());
-    let mut bytes = format!("varibases {VERSION} {game} {ending} {kind}\n").into_bytes();
+/// their values, packed. `has` says which ones a `dtz` table has: see `Table`.
+pub fn file(
+    game: &str,
+    counts: &Counts,
+    kind: Kind,
+    has: u8,
+    sides: &[(Order, Vec<Packed>)],
+) -> Vec<u8> {
+    let (ending, word) = (name(counts), kind.word());
+    let mut bytes = format!("varibases {VERSION} {game} {ending} {word}\n").into_bytes();
+    bytes.extend((kind == Kind::Dtz).then_some(has));
     let mut starts = Vec::new();
     for (order, parts) in sides {
         let groups = order.groups();

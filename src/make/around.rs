@@ -319,8 +319,9 @@ impl<'a> Around<'a> {
 
     /// The squares of a row that a table has to tell. And those where it may tell
     /// anything worse than these final values, since a move that is looked up is
-    /// as good as any other: in a table of lengths, and in one of outcomes.
-    pub fn leave_out(&self, row: &Row, values: &[u8]) -> (u64, [u64; 2]) {
+    /// as good as any other: in a table of lengths, and in one of outcomes. The
+    /// values are lengths, or `by_rule`.
+    pub fn leave_out(&self, row: &Row, values: &[u8], by_rule: bool) -> (u64, [u64; 2]) {
         let (looked_up, open) = match self.game {
             // A capture has to be made, whatever it is worth.
             Game::Antichess => self.antichess_captures(row, false),
@@ -331,7 +332,7 @@ impl<'a> Around<'a> {
             if best == LOST || open >> square & 1 == 0 {
                 continue;
             }
-            let outcomes = [best, value].map(|value| shorten(self.game, value));
+            let outcomes = [best, value].map(|value| shorten(self.game, by_rule, value));
             let settled = [best == value, outcomes[0] == outcomes[1]];
             for (worse, settled) in worse.iter_mut().zip(settled) {
                 *worse |= u64::from(settled) << square;
@@ -341,12 +342,11 @@ impl<'a> Around<'a> {
     }
 }
 
-/// What a row's value starts from by the 50-move rule, by what it starts from
-/// otherwise. After a capture or a pawn's move the rule's count begins anew. So
-/// what that leads to is a win or loss in one half-move if it stands, and else a
-/// draw.
+/// What a row's value starts from by the 50-move rule, by the best that its
+/// captures and pawn moves lead to. After one of these the rule's count begins
+/// anew. So that is a win or loss in one half-move if it stands, and else a draw.
 fn anew(game: Game, value: u8) -> u8 {
-    match (shorten(game, value), game) {
+    match (shorten(game, true, value), game) {
         // It is won already.
         _ if value == 0 => 0,
         (0, _) => 1,
@@ -371,13 +371,14 @@ fn pawn_attacks(side: usize, from: Square) -> Bitboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::make::CURSED;
 
     /// A win or loss that stands is one half-move away, and a cursed one is as
     /// good as a draw.
     #[test]
     fn a_capture_begins_the_count_anew() {
-        for (game, last_loss, lost) in [(Game::Antichess, !49, !1), (Game::Atomic, !50, LOST)] {
-            let values = [0, 1, 50, 51, DRAW, last_loss - 1, last_loss, !1, LOST];
+        for (game, lost) in [(Game::Antichess, !1), (Game::Atomic, LOST)] {
+            let values = [0, 1, 101, CURSED, DRAW, !CURSED, !100, !1, LOST];
             let expected = [0, 1, 1, DRAW, DRAW, DRAW, !1, !1, lost];
             assert_eq!(values.map(|value| anew(game, value)), expected);
         }

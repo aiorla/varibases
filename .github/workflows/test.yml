@@ -23,5 +23,5 @@ jobs:
       - run: cargo test --locked
       - name: Tables to download are whole
         run: |
-          sh download.sh atomic tables wdl 4
+          for kind in wdl dtz; do sh download.sh atomic tables $kind 4; done
           cargo run --locked -- check atomic tables --positions 0
